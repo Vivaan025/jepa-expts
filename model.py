@@ -1,0 +1,173 @@
+"""Two-level, action-free JEPA with surprise-driven segments.
+
+Level 1: frame encoder + short-window predictor of the next frame's target
+embedding. Targets come from a slowly-updated (EMA) copy of the encoder with
+stop-gradient, as in I-JEPA / V-JEPA. (A no-stop-gradient VICReg version made the
+encoder discard the ball's colour, i.e. exactly the unpredictable information
+that surprise depends on.)
+Surprise: level-1 prediction error, thresholded causally against running statistics.
+Level 2: pools level-1 target embeddings between boundaries into one vector per
+segment and predicts the next segment's pooled vector. No pixels are reconstructed.
+
+modes
+  flat     - level 1 only, but with a full-context GRU predictor (baseline)
+  fixed    - level 2 on fixed-length segments (baseline, H-JEPA-style stride)
+  surprise - level 2 on segments cut where level 1 is surprised (ours)
+  oracle   - level 2 on ground-truth event boundaries (upper bound)
+"""
+import copy
+import math
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+
+MAX_SEGMENTS = 64
+
+
+class Encoder(nn.Module):
+    def __init__(self, res, d):
+        super().__init__()
+        chans, layers, c_in = [32, 64, 128, 128, 128], [], 3
+        for i in range(int(math.log2(res)) - 2):  # downsample to 4x4
+            layers += [nn.Conv2d(c_in, chans[i], 3, 2, 1), nn.GroupNorm(8, chans[i]), nn.GELU()]
+            c_in = chans[i]
+        self.conv = nn.Sequential(*layers)
+        self.fc = nn.Linear(c_in * 16, d)
+
+    def forward(self, x):
+        return self.fc(self.conv(x).flatten(1))
+
+
+class LocalPredictor(nn.Module):
+    """Causal conv predictor that only sees the last `window` embeddings."""
+
+    def __init__(self, d, h, window):
+        super().__init__()
+        self.k = max(2, window // 2)
+        self.c1, self.c2 = nn.Conv1d(d, h, self.k), nn.Conv1d(h, h, self.k)
+        self.out = nn.Linear(h, d)
+
+    def forward(self, z):
+        x = z.transpose(1, 2)
+        x = F.gelu(self.c1(F.pad(x, (self.k - 1, 0))))
+        x = F.gelu(self.c2(F.pad(x, (self.k - 1, 0))))
+        return self.out(x.transpose(1, 2))
+
+
+def dilate(mask, tol):
+    return F.max_pool1d(mask.float()[:, None], 2 * tol + 1, 1, tol)[:, 0] > 0
+
+
+class HJEPA(nn.Module):
+    def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99):
+        super().__init__()
+        assert mode in ("flat", "fixed", "surprise", "oracle")
+        if mode == "flat":
+            h = 416  # wider GRU so the flat baseline has about as many parameters as the two-level models
+        self.mode, self.h, self.stride, self.tau, self.lag = mode, h, stride, tau, lag
+        self.ema = ema
+        self.enc = Encoder(res, d)
+        self.enc_target = copy.deepcopy(self.enc).requires_grad_(False)
+        if mode == "flat":
+            self.gru1, self.head1 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
+        else:
+            self.pred1 = LocalPredictor(d, h, window)
+            self.enc2 = nn.Sequential(nn.Linear(d + 1, h), nn.GELU(), nn.Linear(h, d))
+            self.gru2, self.head2 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
+        # running centre / spread of level-1 error, so the threshold follows the encoder as it trains
+        self.register_buffer("err_med", torch.zeros(()))
+        self.register_buffer("err_mad", torch.ones(()))
+        self.register_buffer("stats_init", torch.zeros((), dtype=torch.bool))
+        # read-out probes, trained on detached features only (never shape the model)
+        self.probe_next = nn.Sequential(nn.Linear(h + d, h), nn.GELU(), nn.Linear(h, n_colours))
+        self.probe_cur = nn.Linear(d, n_colours)
+
+    @torch.no_grad()
+    def update_target(self):
+        for p, q in zip(self.enc.parameters(), self.enc_target.parameters()):
+            q.lerp_(p, 1 - self.ema)
+
+    def boundaries(self, surprise):
+        """Causal: a frame is a boundary if its error is far above the running norm
+        and the previous frame was not already one."""
+        if self.training:
+            med = surprise.median()
+            mad = (surprise - med).abs().median()
+            if not self.stats_init:
+                self.err_med.copy_(med); self.err_mad.copy_(mad); self.stats_init.fill_(True)
+            else:
+                self.err_med.lerp_(med, 0.01); self.err_mad.lerp_(mad, 0.01)
+        score = (surprise - self.err_med) / (1.4826 * self.err_mad + 1e-8)
+        b = score > self.tau
+        b[:, 0] = False
+        b[:, 1:] &= ~b[:, :-1].clone()
+        return b
+
+    def forward(self, frames, bounce, colour, index):
+        B, T = frames.shape[:2]
+        x = frames.flatten(0, 1)
+        z = self.enc(x).view(B, T, -1)
+        with torch.no_grad():  # prediction targets: EMA encoder, normalised, no gradient
+            zt = self.enc_target(x)
+            zt = F.layer_norm(zt, zt.shape[-1:]).view(B, T, -1)
+
+        # ---- level 1: predict the next frame embedding
+        if self.mode == "flat":
+            hseq, _ = self.gru1(z)
+            pred = self.head1(hseq)
+        else:
+            pred = self.pred1(z)
+        err = (pred[:, :-1] - zt[:, 1:]).pow(2).mean(-1)  # [B,T-1], err[t] is for frame t+1
+        loss1 = err.mean()
+        surprise = F.pad(err.detach(), (1, 0))  # indexed by the frame that was mispredicted
+        pb = self.boundaries(surprise)
+
+        # ---- level 2: predict the next segment embedding
+        loss2, n_seg = z.new_zeros(()), z.new_zeros(())
+        if self.mode == "flat":
+            long_ctx = hseq
+        else:
+            if self.mode == "surprise":
+                cut = pb
+            elif self.mode == "oracle":
+                cut = bounce
+            else:
+                cut = (torch.arange(T, device=z.device) % self.stride == 0).expand(B, T).clone()
+                cut[:, 0] = False
+            seg = cut.long().cumsum(1).clamp(max=MAX_SEGMENTS - 1)  # segment id of each frame
+            N = int(seg.max()) + 1
+            zd = zt  # level 2 reads level-1 targets; no gradient flows back into level 1
+            sums = zd.new_zeros(B, N, zd.shape[-1]).scatter_add_(1, seg[..., None].expand_as(zd), zd)
+            count = zd.new_zeros(B, N).scatter_add_(1, seg, torch.ones_like(seg, dtype=zd.dtype))
+            valid = count > 0
+            count = count.clamp(min=1)
+            pooled = sums / count[..., None]  # one vector per segment
+            H, _ = self.gru2(self.enc2(torch.cat([pooled, count.log()[..., None] / 5], -1)))
+            m = valid[:, 1:].float()
+            e2 = (self.head2(H)[:, :-1] - pooled[:, 1:]).pow(2).mean(-1)
+            loss2 = (e2 * m).sum() / m.sum().clamp(min=1)
+            # what level 2 knew before the current segment began
+            Hprev = F.pad(H, (0, 0, 1, 0))[:, :N]
+            long_ctx = Hprev.gather(1, seg[..., None].expand(-1, -1, self.h))
+            n_seg = valid.float().sum(1).mean()
+
+        # ---- probes on detached features
+        ctx = torch.cat([long_ctx, zt], -1).detach()
+        sel = bounce[:, 1:] & (index[:, 1:] >= self.lag)  # frame just before a predictable bounce
+        logit_next, tgt_next = self.probe_next(ctx[:, :-1][sel]), colour[:, 1:][sel]
+        logit_cur = self.probe_cur(zt)
+        probe_loss = F.cross_entropy(logit_next, tgt_next) + F.cross_entropy(logit_cur.flatten(0, 1), colour.flatten())
+
+        tol = 2
+        tp_p = (pb & dilate(bounce, tol)).sum().float()
+        tp_r = (bounce & dilate(pb, tol)).sum().float()
+        prec, rec = tp_p / pb.sum().clamp(min=1), tp_r / bounce.sum().clamp(min=1)
+        stats = {
+            "loss1": loss1.detach(), "loss2": loss2.detach(),
+            "next_colour_acc": (logit_next.argmax(-1) == tgt_next).float().mean(),
+            "cur_colour_acc": (logit_cur.argmax(-1) == colour).float().mean(),
+            "boundary_precision": prec, "boundary_recall": rec,
+            "boundary_f1": 2 * prec * rec / (prec + rec).clamp(min=1e-8),
+            "segments_per_seq": n_seg, "true_bounces_per_seq": bounce.float().sum(1).mean(),
+        }
+        return loss1 + loss2 + probe_loss, stats
