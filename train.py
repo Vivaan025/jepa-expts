@@ -26,7 +26,7 @@ def evaluate(model, a, device, n_batches=20):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--mode", required=True, choices=["flat", "fixed", "surprise", "oracle"])
+    ap.add_argument("--mode", required=True, choices=["flat", "flat_tf", "fixed", "surprise", "oracle"])
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--steps", type=int, default=10000)
     ap.add_argument("--batch", type=int, default=32)

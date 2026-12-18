@@ -11,6 +11,7 @@ segment and predicts the next segment's pooled vector. No pixels are reconstruct
 
 modes
   flat     - level 1 only, but with a full-context GRU predictor (baseline)
+  flat_tf  - level 1 only, with a full-context causal Transformer predictor (baseline)
   fixed    - level 2 on fixed-length segments (baseline, H-JEPA-style stride)
   surprise - level 2 on segments cut where level 1 is surprised (ours)
   oracle   - level 2 on ground-truth event boundaries (upper bound)
@@ -61,14 +62,21 @@ def dilate(mask, tol):
 class HJEPA(nn.Module):
     def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99):
         super().__init__()
-        assert mode in ("flat", "fixed", "surprise", "oracle")
+        assert mode in ("flat", "flat_tf", "fixed", "surprise", "oracle")
+        # flat baselines get a wider predictor so they have about as many parameters as the two-level models
         if mode == "flat":
-            h = 416  # wider GRU so the flat baseline has about as many parameters as the two-level models
+            h = 416
+        elif mode == "flat_tf":
+            h = 160
         self.mode, self.h, self.stride, self.tau, self.lag = mode, h, stride, tau, lag
         self.ema = ema
         self.enc = Encoder(res, d)
         self.enc_target = copy.deepcopy(self.enc).requires_grad_(False)
-        if mode == "flat":
+        if mode == "flat_tf":
+            self.inp1 = nn.Linear(d, h)
+            layer = nn.TransformerEncoderLayer(h, 4, 4 * h, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
+            self.tf1, self.head1 = nn.TransformerEncoder(layer, 2), nn.Sequential(nn.LayerNorm(h), nn.Linear(h, d))
+        elif mode == "flat":
             self.gru1, self.head1 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
         else:
             self.pred1 = LocalPredictor(d, h, window)
@@ -112,7 +120,13 @@ class HJEPA(nn.Module):
             zt = F.layer_norm(zt, zt.shape[-1:]).view(B, T, -1)
 
         # ---- level 1: predict the next frame embedding
-        if self.mode == "flat":
+        if self.mode == "flat_tf":
+            pos = torch.arange(T, device=z.device)[:, None] / (10000 ** (torch.arange(0, self.h, 2, device=z.device) / self.h))
+            pe = torch.stack([pos.sin(), pos.cos()], -1).flatten(1)
+            causal = torch.triu(torch.ones(T, T, dtype=torch.bool, device=z.device), 1)
+            hseq = self.tf1(self.inp1(z) + pe, mask=causal)
+            pred = self.head1(hseq)
+        elif self.mode == "flat":
             hseq, _ = self.gru1(z)
             pred = self.head1(hseq)
         else:
@@ -124,7 +138,7 @@ class HJEPA(nn.Module):
 
         # ---- level 2: predict the next segment embedding
         loss2, n_seg = z.new_zeros(()), z.new_zeros(())
-        if self.mode == "flat":
+        if self.mode.startswith("flat"):
             long_ctx = hseq
         else:
             if self.mode == "surprise":

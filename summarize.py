@@ -8,7 +8,7 @@ for f in glob.glob((sys.argv[1] if len(sys.argv) > 1 else "results") + "/*.json"
     runs.setdefault(r["args"]["mode"], []).append(r)
 
 print(f"{'mode':<10}{'n':>3}{'params':>9}" + "".join(f"{k:>22}" for k in KEYS))
-for mode in ["flat", "fixed", "surprise", "oracle"]:
+for mode in ["flat", "flat_tf", "fixed", "surprise", "oracle"]:
     rs = runs.get(mode, [])
     if not rs:
         continue
