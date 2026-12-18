@@ -60,7 +60,8 @@ def dilate(mask, tol):
 
 
 class HJEPA(nn.Module):
-    def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99):
+    def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99,
+                 tf_layers=2, supervised=False, boundary_weight=1.0):
         super().__init__()
         assert mode in ("flat", "flat_tf", "fixed", "surprise", "oracle")
         # flat baselines get a wider predictor so they have about as many parameters as the two-level models
@@ -69,13 +70,13 @@ class HJEPA(nn.Module):
         elif mode == "flat_tf":
             h = 160
         self.mode, self.h, self.stride, self.tau, self.lag = mode, h, stride, tau, lag
-        self.ema = ema
+        self.ema, self.supervised, self.boundary_weight = ema, supervised, boundary_weight
         self.enc = Encoder(res, d)
         self.enc_target = copy.deepcopy(self.enc).requires_grad_(False)
         if mode == "flat_tf":
             self.inp1 = nn.Linear(d, h)
             layer = nn.TransformerEncoderLayer(h, 4, 4 * h, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
-            self.tf1, self.head1 = nn.TransformerEncoder(layer, 2), nn.Sequential(nn.LayerNorm(h), nn.Linear(h, d))
+            self.tf1, self.head1 = nn.TransformerEncoder(layer, tf_layers), nn.Sequential(nn.LayerNorm(h), nn.Linear(h, d))
         elif mode == "flat":
             self.gru1, self.head1 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
         else:
@@ -135,6 +136,8 @@ class HJEPA(nn.Module):
         loss1 = err.mean()
         surprise = F.pad(err.detach(), (1, 0))  # indexed by the frame that was mispredicted
         pb = self.boundaries(surprise)
+        if self.boundary_weight != 1:  # ablation: upweight the level-1 loss on surprising frames
+            loss1 = (err * (1 + (self.boundary_weight - 1) * pb[:, 1:].float())).mean()
 
         # ---- level 2: predict the next segment embedding
         loss2, n_seg = z.new_zeros(()), z.new_zeros(())
@@ -166,7 +169,9 @@ class HJEPA(nn.Module):
             n_seg = valid.float().sum(1).mean()
 
         # ---- probes on detached features
-        ctx = torch.cat([long_ctx, zt], -1).detach()
+        ctx = torch.cat([long_ctx, zt], -1)
+        if not self.supervised:  # supervised=True is a sanity check only: labels then train the model
+            ctx = ctx.detach()
         sel = bounce[:, 1:] & (index[:, 1:] >= self.lag)  # frame just before a predictable bounce
         logit_next, tgt_next = self.probe_next(ctx[:, :-1][sel]), colour[:, 1:][sel]
         logit_cur = self.probe_cur(zt)

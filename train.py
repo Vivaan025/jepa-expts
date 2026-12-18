@@ -36,6 +36,9 @@ def main():
     ap.add_argument("--stride", type=int, default=12)
     ap.add_argument("--tau", type=float, default=4.0)
     ap.add_argument("--window", type=int, default=8)
+    ap.add_argument("--tf_layers", type=int, default=2, help="depth of the flat_tf predictor")
+    ap.add_argument("--supervised", action="store_true", help="sanity check: let colour labels train the model")
+    ap.add_argument("--boundary_weight", type=float, default=1.0, help="ablation: level-1 loss weight on surprising frames")
     ap.add_argument("--eval_every", type=int, default=2000)
     ap.add_argument("--out", default="results")
     a = ap.parse_args()
@@ -43,7 +46,8 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
     torch.backends.cudnn.benchmark = True
-    model = HJEPA(a.mode, a.res, bounce.K, bounce.LAG, window=a.window, stride=a.stride, tau=a.tau).to(device)
+    model = HJEPA(a.mode, a.res, bounce.K, bounce.LAG, window=a.window, stride=a.stride, tau=a.tau,
+                  tf_layers=a.tf_layers, supervised=a.supervised, boundary_weight=a.boundary_weight).to(device)
     n_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("probe", "enc_target")))
     print(f"mode={a.mode} seed={a.seed} device={device} params={n_params} chance={1 / (bounce.K - 1):.3f}", flush=True)
     opt = torch.optim.AdamW(model.parameters(), lr=a.lr, weight_decay=0.01)
