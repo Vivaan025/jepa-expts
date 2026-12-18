@@ -17,7 +17,7 @@ def evaluate(model, a, device, n_batches=20):
     gen = torch.Generator(device=device).manual_seed(999)
     tot = {}
     for _ in range(n_batches):
-        _, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, gen, lag=a.lag))
+        _, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, gen, lag=a.lag, speed=a.speed))
         for k, v in stats.items():
             tot[k] = tot.get(k, 0.0) + v.item() / n_batches
     model.train()
@@ -40,6 +40,7 @@ def main():
     ap.add_argument("--supervised", action="store_true", help="sanity check: let colour labels train the model")
     ap.add_argument("--boundary_weight", type=float, default=1.0, help="ablation: level-1 loss weight on surprising frames")
     ap.add_argument("--lag", type=int, default=bounce.LAG, help="how many bounces back the next colour depends on")
+    ap.add_argument("--speed", type=float, default=1.0, help="ball speed multiplier; 0.25 means 4x more frames per bounce")
     ap.add_argument("--l2", default="gru", choices=["gru", "tf"], help="level-2 sequence model")
     ap.add_argument("--eval_every", type=int, default=2000)
     ap.add_argument("--out", default="results")
@@ -59,7 +60,7 @@ def main():
     path = os.path.join(a.out, f"{a.mode}_s{a.seed}.json")
     history, t0 = [], time.time()
     for step in range(1, a.steps + 1):
-        loss, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, lag=a.lag))
+        loss, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, lag=a.lag, speed=a.speed))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)

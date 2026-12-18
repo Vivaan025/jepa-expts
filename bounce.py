@@ -32,7 +32,7 @@ def _colour_sequences(B, n, device, gen, lag):
     return c
 
 
-def make_batch(B, T, res, device, gen=None, radius=0.09, lag=LAG):
+def make_batch(B, T, res, device, gen=None, radius=0.09, lag=LAG, speed=1.0):
     """Returns
     frames [B,T,3,res,res] float in [0,1]
     bounce [B,T] bool   - True at the first frame showing a new colour
@@ -41,7 +41,7 @@ def make_batch(B, T, res, device, gen=None, radius=0.09, lag=LAG):
     """
     L = 1 - 2 * radius  # span the ball centre can travel
     p0 = torch.rand(B, 2, device=device, generator=gen) * L
-    speed = 0.03 + 0.04 * torch.rand(B, 1, device=device, generator=gen)
+    speed = speed * (0.03 + 0.04 * torch.rand(B, 1, device=device, generator=gen))  # speed<1: fewer bounces per frame
     ang = 2 * math.pi * torch.rand(B, 1, device=device, generator=gen)
     v = speed * torch.cat([ang.cos(), ang.sin()], 1)
     t = torch.arange(T, device=device, dtype=torch.float)
