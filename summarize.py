@@ -16,4 +16,6 @@ for mode in ["flat", "flat_tf", "fixed", "surprise", "oracle"]:
     for k in KEYS:
         xs = [r["final"][k] for r in rs]
         row += f"{st.mean(xs):>14.3f} +/-{(st.stdev(xs) if len(xs) > 1 else 0):.3f}"
+    if "ms_per_step" in rs[0]:
+        row += f"   {st.mean(r['ms_per_step'] for r in rs):.0f} ms/step, {max(r['peak_gpu_mb'] for r in rs)} MB peak"
     print(row)

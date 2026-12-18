@@ -15,24 +15,24 @@ LAG = 6
 PALETTE = torch.tensor([[1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1]], dtype=torch.float)
 
 
-def _colour_sequences(B, n, device, gen):
+def _colour_sequences(B, n, device, gen, lag):
     """[B, n] colour indices following the rule above, consecutive ones distinct."""
-    n = max(n, LAG + 1)
+    n = max(n, lag + 1)
     c = torch.zeros(B, n, dtype=torch.long, device=device)
     todo = torch.ones(B, dtype=torch.bool, device=device)
     while todo.any():
         init = torch.randint(K, (B, 1), device=device, generator=gen)
-        steps = torch.randint(1, K, (B, LAG - 1), device=device, generator=gen)
+        steps = torch.randint(1, K, (B, lag - 1), device=device, generator=gen)
         init = torch.cat([init, steps], 1).cumsum(1) % K  # consecutive distinct
-        c[todo, :LAG] = init[todo]
-        # need colour[LAG] = colour[0]+1 to differ from colour[LAG-1]
-        todo = (c[:, 0] + 1) % K == c[:, LAG - 1]
-    for i in range(LAG, n):
-        c[:, i] = (c[:, i - LAG] + 1) % K
+        c[todo, :lag] = init[todo]
+        # need colour[lag] = colour[0]+1 to differ from colour[lag-1]
+        todo = (c[:, 0] + 1) % K == c[:, lag - 1]
+    for i in range(lag, n):
+        c[:, i] = (c[:, i - lag] + 1) % K
     return c
 
 
-def make_batch(B, T, res, device, gen=None, radius=0.09):
+def make_batch(B, T, res, device, gen=None, radius=0.09, lag=LAG):
     """Returns
     frames [B,T,3,res,res] float in [0,1]
     bounce [B,T] bool   - True at the first frame showing a new colour
@@ -53,7 +53,7 @@ def make_batch(B, T, res, device, gen=None, radius=0.09):
     bounce = torch.zeros(B, T, dtype=torch.bool, device=device)
     bounce[:, 1:] = (walls[:, 1:] != walls[:, :-1]).any(-1)
     index = bounce.long().cumsum(1)
-    colour = _colour_sequences(B, int(index.max()) + 1, device, gen).gather(1, index)
+    colour = _colour_sequences(B, int(index.max()) + 1, device, gen, lag).gather(1, index)
 
     xs = (torch.arange(res, device=device, dtype=torch.float) + 0.5) / res
     dx = xs[None, None, None, :] - pos[:, :, 0][:, :, None, None]

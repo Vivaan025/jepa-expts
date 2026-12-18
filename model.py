@@ -22,7 +22,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-MAX_SEGMENTS = 64
 
 
 class Encoder(nn.Module):
@@ -59,9 +58,24 @@ def dilate(mask, tol):
     return F.max_pool1d(mask.float()[:, None], 2 * tol + 1, 1, tol)[:, 0] > 0
 
 
+class CausalTransformer(nn.Module):
+    def __init__(self, d_in, h, layers):
+        super().__init__()
+        self.h, self.inp = h, nn.Linear(d_in, h)
+        layer = nn.TransformerEncoderLayer(h, 4, 4 * h, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
+        self.tf = nn.TransformerEncoder(layer, layers)
+
+    def forward(self, x):
+        T, dev = x.shape[1], x.device
+        pos = torch.arange(T, device=dev)[:, None] / (10000 ** (torch.arange(0, self.h, 2, device=dev) / self.h))
+        pe = torch.stack([pos.sin(), pos.cos()], -1).flatten(1)
+        causal = torch.triu(torch.ones(T, T, dtype=torch.bool, device=dev), 1)
+        return self.tf(self.inp(x) + pe, mask=causal)
+
+
 class HJEPA(nn.Module):
     def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99,
-                 tf_layers=2, supervised=False, boundary_weight=1.0):
+                 tf_layers=2, supervised=False, boundary_weight=1.0, l2="gru"):
         super().__init__()
         assert mode in ("flat", "flat_tf", "fixed", "surprise", "oracle")
         # flat baselines get a wider predictor so they have about as many parameters as the two-level models
@@ -69,7 +83,8 @@ class HJEPA(nn.Module):
             h = 416
         elif mode == "flat_tf":
             h = 160
-        self.mode, self.h, self.stride, self.tau, self.lag = mode, h, stride, tau, lag
+        self.mode, self.h, self.stride, self.tau, self.lag, self.l2 = mode, h, stride, tau, lag, l2
+        ctx_h = h
         self.ema, self.supervised, self.boundary_weight = ema, supervised, boundary_weight
         self.enc = Encoder(res, d)
         self.enc_target = copy.deepcopy(self.enc).requires_grad_(False)
@@ -82,13 +97,18 @@ class HJEPA(nn.Module):
         else:
             self.pred1 = LocalPredictor(d, h, window)
             self.enc2 = nn.Sequential(nn.Linear(d + 1, h), nn.GELU(), nn.Linear(h, d))
-            self.gru2, self.head2 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
+            if l2 == "tf":  # level 2 as a causal Transformer over events
+                ctx_h = 160
+                self.seq2 = CausalTransformer(d, ctx_h, tf_layers)
+                self.head2 = nn.Sequential(nn.LayerNorm(ctx_h), nn.Linear(ctx_h, d))
+            else:
+                self.seq2, self.head2 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
         # running centre / spread of level-1 error, so the threshold follows the encoder as it trains
         self.register_buffer("err_med", torch.zeros(()))
         self.register_buffer("err_mad", torch.ones(()))
         self.register_buffer("stats_init", torch.zeros((), dtype=torch.bool))
         # read-out probes, trained on detached features only (never shape the model)
-        self.probe_next = nn.Sequential(nn.Linear(h + d, h), nn.GELU(), nn.Linear(h, n_colours))
+        self.probe_next = nn.Sequential(nn.Linear(ctx_h + d, 256), nn.GELU(), nn.Linear(256, n_colours))
         self.probe_cur = nn.Linear(d, n_colours)
 
     @torch.no_grad()
@@ -151,7 +171,7 @@ class HJEPA(nn.Module):
             else:
                 cut = (torch.arange(T, device=z.device) % self.stride == 0).expand(B, T).clone()
                 cut[:, 0] = False
-            seg = cut.long().cumsum(1).clamp(max=MAX_SEGMENTS - 1)  # segment id of each frame
+            seg = cut.long().cumsum(1).clamp(max=max(T // 4, 8) - 1)  # segment id of each frame
             N = int(seg.max()) + 1
             zd = zt  # level 2 reads level-1 targets; no gradient flows back into level 1
             sums = zd.new_zeros(B, N, zd.shape[-1]).scatter_add_(1, seg[..., None].expand_as(zd), zd)
@@ -159,13 +179,14 @@ class HJEPA(nn.Module):
             valid = count > 0
             count = count.clamp(min=1)
             pooled = sums / count[..., None]  # one vector per segment
-            H, _ = self.gru2(self.enc2(torch.cat([pooled, count.log()[..., None] / 5], -1)))
+            u = self.enc2(torch.cat([pooled, count.log()[..., None] / 5], -1))
+            H = self.seq2(u) if self.l2 == "tf" else self.seq2(u)[0]
             m = valid[:, 1:].float()
             e2 = (self.head2(H)[:, :-1] - pooled[:, 1:]).pow(2).mean(-1)
             loss2 = (e2 * m).sum() / m.sum().clamp(min=1)
             # what level 2 knew before the current segment began
             Hprev = F.pad(H, (0, 0, 1, 0))[:, :N]
-            long_ctx = Hprev.gather(1, seg[..., None].expand(-1, -1, self.h))
+            long_ctx = Hprev.gather(1, seg[..., None].expand(-1, -1, H.shape[-1]))
             n_seg = valid.float().sum(1).mean()
 
         # ---- probes on detached features
