@@ -75,7 +75,7 @@ class CausalTransformer(nn.Module):
 
 class HJEPA(nn.Module):
     def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99,
-                 tf_layers=2, supervised=False, boundary_weight=1.0, l2="gru"):
+                 tf_layers=2, supervised=False, boundary_weight=1.0, l2="gru", floor=0.0):
         super().__init__()
         assert mode in ("flat", "flat_tf", "fixed", "surprise", "oracle")
         # flat baselines get a wider predictor so they have about as many parameters as the two-level models
@@ -84,7 +84,7 @@ class HJEPA(nn.Module):
         elif mode == "flat_tf":
             h = 160
         self.mode, self.h, self.stride, self.tau, self.lag, self.l2 = mode, h, stride, tau, lag, l2
-        ctx_h = h
+        ctx_h, self.floor = h, floor
         self.ema, self.supervised, self.boundary_weight = ema, supervised, boundary_weight
         self.enc = Encoder(res, d)
         self.enc_target = copy.deepcopy(self.enc).requires_grad_(False)
@@ -106,6 +106,7 @@ class HJEPA(nn.Module):
         # running centre / spread of level-1 error, so the threshold follows the encoder as it trains
         self.register_buffer("err_med", torch.zeros(()))
         self.register_buffer("err_mad", torch.ones(()))
+        self.register_buffer("err_max", torch.ones(()))
         self.register_buffer("stats_init", torch.zeros((), dtype=torch.bool))
         # read-out probes, trained on detached features only (never shape the model)
         self.probe_next = nn.Sequential(nn.Linear(ctx_h + d, 256), nn.GELU(), nn.Linear(256, n_colours))
@@ -123,11 +124,13 @@ class HJEPA(nn.Module):
             med = surprise.median()
             mad = (surprise - med).abs().median()
             if not self.stats_init:
-                self.err_med.copy_(med); self.err_mad.copy_(mad); self.stats_init.fill_(True)
+                self.err_med.copy_(med); self.err_mad.copy_(mad); self.err_max.copy_(surprise.max()); self.stats_init.fill_(True)
             else:
-                self.err_med.lerp_(med, 0.01); self.err_mad.lerp_(mad, 0.01)
+                self.err_med.lerp_(med, 0.01); self.err_mad.lerp_(mad, 0.01); self.err_max.lerp_(surprise.max(), 0.01)
         score = (surprise - self.err_med) / (1.4826 * self.err_mad + 1e-8)
         b = score > self.tau
+        if self.floor > 0:  # also require a sizeable spike (cf. SUNTA's peak prominence), so that
+            b &= surprise > self.floor * self.err_max  # tiny wobbles in very predictable video are ignored
         b[:, 0] = False
         b[:, 1:] &= ~b[:, :-1].clone()
         return b

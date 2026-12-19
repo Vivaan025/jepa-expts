@@ -41,6 +41,9 @@ def main():
     ap.add_argument("--boundary_weight", type=float, default=1.0, help="ablation: level-1 loss weight on surprising frames")
     ap.add_argument("--lag", type=int, default=bounce.LAG, help="how many bounces back the next colour depends on")
     ap.add_argument("--speed", type=float, default=1.0, help="ball speed multiplier; 0.25 means 4x more frames per bounce")
+    ap.add_argument("--floor", type=float, default=0.0, help="boundary needs error above this fraction of the running max")
+    ap.add_argument("--pretrain_steps", type=int, default=0,
+                    help="train at normal ball speed for this many steps, then freeze the frame encoder and switch to --speed")
     ap.add_argument("--l2", default="gru", choices=["gru", "tf"], help="level-2 sequence model")
     ap.add_argument("--eval_every", type=int, default=2000)
     ap.add_argument("--out", default="results")
@@ -49,7 +52,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
     torch.backends.cudnn.benchmark = True
-    model = HJEPA(a.mode, a.res, bounce.K, a.lag, l2=a.l2, window=a.window, stride=a.stride, tau=a.tau,
+    model = HJEPA(a.mode, a.res, bounce.K, a.lag, l2=a.l2, floor=a.floor, window=a.window, stride=a.stride, tau=a.tau,
                   tf_layers=a.tf_layers, supervised=a.supervised, boundary_weight=a.boundary_weight).to(device)
     n_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("probe", "enc_target")))
     print(f"mode={a.mode} seed={a.seed} device={device} params={n_params} chance={1 / (bounce.K - 1):.3f}", flush=True)
@@ -60,12 +63,18 @@ def main():
     path = os.path.join(a.out, f"{a.mode}_s{a.seed}.json")
     history, t0 = [], time.time()
     for step in range(1, a.steps + 1):
-        loss, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, lag=a.lag, speed=a.speed))
+        pre = step <= a.pretrain_steps
+        loss, stats = model(*bounce.make_batch(a.batch, a.length, a.res, device, lag=a.lag, speed=1.0 if pre else a.speed))
         opt.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
         opt.step()
         model.update_target()
+        if step == a.pretrain_steps:  # from here on the frame encoder is fixed
+            model.enc.requires_grad_(False)
+            model.enc_target.load_state_dict(model.enc.state_dict())
+            model.ema = 1.0
+            print(f"step {step}: frame encoder frozen, ball speed now {a.speed}", flush=True)
         sched.step()
         if step % 200 == 0:
             print(f"step {step:6d} " + " ".join(f"{k}={v.item():.3f}" for k, v in stats.items()), flush=True)
