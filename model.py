@@ -58,6 +58,33 @@ def dilate(mask, tol):
     return F.max_pool1d(mask.float()[:, None], 2 * tol + 1, 1, tol)[:, 0] > 0
 
 
+def rope(x):
+    """Rotary position embedding on [B, heads, T, D]: attention then depends on relative distance."""
+    T, D = x.shape[-2], x.shape[-1]
+    freqs = 1.0 / (10000 ** (torch.arange(0, D, 2, device=x.device) / D))
+    ang = torch.arange(T, device=x.device)[:, None] * freqs[None]
+    cos, sin = ang.cos(), ang.sin()
+    x1, x2 = x[..., 0::2], x[..., 1::2]
+    return torch.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], -1).flatten(-2)
+
+
+class RopeBlock(nn.Module):
+    """Pre-norm causal Transformer block with rotary positions (same size as the sinusoidal one)."""
+    def __init__(self, d, heads=4):
+        super().__init__()
+        self.heads = heads
+        self.qkv, self.proj = nn.Linear(d, 3 * d), nn.Linear(d, d)
+        self.n1, self.n2 = nn.LayerNorm(d), nn.LayerNorm(d)
+        self.mlp = nn.Sequential(nn.Linear(d, 4 * d), nn.GELU(), nn.Linear(4 * d, d))
+
+    def forward(self, x):
+        B, T, D = x.shape
+        q, k, v = self.qkv(self.n1(x)).view(B, T, 3, self.heads, D // self.heads).permute(2, 0, 3, 1, 4)
+        a = F.scaled_dot_product_attention(rope(q), rope(k), v, is_causal=True)
+        x = x + self.proj(a.transpose(1, 2).reshape(B, T, D))
+        return x + self.mlp(self.n2(x))
+
+
 class CausalTransformer(nn.Module):
     def __init__(self, d_in, h, layers):
         super().__init__()
@@ -75,7 +102,7 @@ class CausalTransformer(nn.Module):
 
 class HJEPA(nn.Module):
     def __init__(self, mode, res, n_colours, lag, d=64, h=256, window=8, stride=12, tau=4.0, ema=0.99,
-                 tf_layers=2, supervised=False, boundary_weight=1.0, l2="gru", floor=0.0):
+                 tf_layers=2, supervised=False, boundary_weight=1.0, l2="gru", floor=0.0, pos="sin"):
         super().__init__()
         assert mode in ("flat", "flat_tf", "fixed", "surprise", "oracle")
         # flat baselines get a wider predictor so they have about as many parameters as the two-level models
@@ -84,6 +111,7 @@ class HJEPA(nn.Module):
         elif mode == "flat_tf":
             h = 160
         self.mode, self.h, self.stride, self.tau, self.lag, self.l2 = mode, h, stride, tau, lag, l2
+        self.pos = pos
         ctx_h, self.floor = h, floor
         self.ema, self.supervised, self.boundary_weight = ema, supervised, boundary_weight
         self.enc = Encoder(res, d)
@@ -91,7 +119,11 @@ class HJEPA(nn.Module):
         if mode == "flat_tf":
             self.inp1 = nn.Linear(d, h)
             layer = nn.TransformerEncoderLayer(h, 4, 4 * h, dropout=0.0, activation="gelu", batch_first=True, norm_first=True)
-            self.tf1, self.head1 = nn.TransformerEncoder(layer, tf_layers), nn.Sequential(nn.LayerNorm(h), nn.Linear(h, d))
+            self.head1 = nn.Sequential(nn.LayerNorm(h), nn.Linear(h, d))
+            if pos == "rope":
+                self.tf1 = nn.Sequential(*[RopeBlock(h) for _ in range(tf_layers)])
+            else:
+                self.tf1 = nn.TransformerEncoder(layer, tf_layers)
         elif mode == "flat":
             self.gru1, self.head1 = nn.GRU(d, h, batch_first=True), nn.Linear(h, d)
         else:
@@ -144,7 +176,10 @@ class HJEPA(nn.Module):
             zt = F.layer_norm(zt, zt.shape[-1:]).view(B, T, -1)
 
         # ---- level 1: predict the next frame embedding
-        if self.mode == "flat_tf":
+        if self.mode == "flat_tf" and self.pos == "rope":
+            hseq = self.tf1(self.inp1(z))
+            pred = self.head1(hseq)
+        elif self.mode == "flat_tf":
             pos = torch.arange(T, device=z.device)[:, None] / (10000 ** (torch.arange(0, self.h, 2, device=z.device) / self.h))
             pe = torch.stack([pos.sin(), pos.cos()], -1).flatten(1)
             causal = torch.triu(torch.ones(T, T, dtype=torch.bool, device=z.device), 1)

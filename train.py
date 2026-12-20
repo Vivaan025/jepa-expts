@@ -44,6 +44,7 @@ def main():
     ap.add_argument("--floor", type=float, default=0.0, help="boundary needs error above this fraction of the running max")
     ap.add_argument("--pretrain_steps", type=int, default=0,
                     help="train at normal ball speed for this many steps, then freeze the frame encoder and switch to --speed")
+    ap.add_argument("--pos", default="sin", choices=["sin", "rope"], help="flat_tf position handling")
     ap.add_argument("--l2", default="gru", choices=["gru", "tf"], help="level-2 sequence model")
     ap.add_argument("--eval_every", type=int, default=2000)
     ap.add_argument("--out", default="results")
@@ -52,7 +53,7 @@ def main():
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(a.seed)
     torch.backends.cudnn.benchmark = True
-    model = HJEPA(a.mode, a.res, bounce.K, a.lag, l2=a.l2, floor=a.floor, window=a.window, stride=a.stride, tau=a.tau,
+    model = HJEPA(a.mode, a.res, bounce.K, a.lag, l2=a.l2, pos=a.pos, floor=a.floor, window=a.window, stride=a.stride, tau=a.tau,
                   tf_layers=a.tf_layers, supervised=a.supervised, boundary_weight=a.boundary_weight).to(device)
     n_params = sum(p.numel() for n, p in model.named_parameters() if not n.startswith(("probe", "enc_target")))
     print(f"mode={a.mode} seed={a.seed} device={device} params={n_params} chance={1 / (bounce.K - 1):.3f}", flush=True)
